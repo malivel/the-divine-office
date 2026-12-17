@@ -13,4 +13,7 @@ public struct Walker : IComponentData
 {
     public float Speed;     // скорость, метров в секунду
     public int TargetIndex; // к какой точке по счёту идёт сейчас
+    public int Priority;    // меньше число — главнее
+    public float Lane;      // на сколько сейчас смещён вправо от линии
+
 }

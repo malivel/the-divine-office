@@ -4,71 +4,266 @@ using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
 
-[BurstCompile]
-public partial struct WalkSystem : ISystem
+public static class WalkConfig
 {
-    const float ArriveRadius = 0.15f; // на каком расстоянии точка считается достигнутой
-    const float Gap = 0.1f;           // небольшой зазор между кубами
+    public const float ArriveRadius = 0.15f; // точка считается достигнутой
+    public const float Gap = 0.05f;          // зазор между кубами
+    public const float LookAhead = 1.5f;     // длина «коридора» вперёд
+    public const float LaneOffset = 0.6f;    // на сколько уходим вправо при встрече
+    public const float LaneSpeed = 2f;       // скорость ухода вбок, м/с
+    public const float DetectRange = 4f;     // с какого расстояния замечаем встречного
+}
 
-    [BurstCompile]
-    public void OnUpdate(ref SystemState state)
+// «снимок» куба на начало кадра
+public struct WalkerSnapshot
+{
+    public float3 Position;
+    public float3 Heading; // куда смотрит (к текущей цели)
+    public float Size;
+    public int Priority;   // меньше число — главнее
+    public int Id;         // для равных приоритетов
+}
+
+// план шага куба на этот кадр
+public struct WalkerPlan
+{
+    public float3 Desired;
+    public bool Moving;
+}
+
+public static class WalkMath
+{
+    public static float Cheb(float3 a, float3 b)
     {
-        float dt = SystemAPI.Time.DeltaTime;
+        return math.max(math.abs(a.x - b.x), math.abs(a.z - b.z));
+    }
 
-        // запоминаем, где стоят все ходоки
-        var query = SystemAPI.QueryBuilder().WithAll<Walker, LocalTransform>().Build();
-        var entities = query.ToEntityArray(Allocator.Temp);
-        var others = query.ToComponentDataArray<LocalTransform>(Allocator.Temp);
+    // шаг запрещён, если он залезает в препятствие и сближает с ним
+    public static bool Blocks(float3 from, float3 to, float3 obstacle, float minDist)
+    {
+        float now = Cheb(from, obstacle);
+        float next = Cheb(to, obstacle);
+        return next < minDist && next < now;
+    }
+}
 
-        foreach (var (transform, walker, points, self) in
-                 SystemAPI.Query<RefRW<LocalTransform>, RefRW<Walker>, DynamicBuffer<Waypoint>>()
-                          .WithEntityAccess())
+// Фаза 1: снимок всех кубов
+[BurstCompile]
+partial struct SnapshotJob : IJobEntity
+{
+    [NativeDisableParallelForRestriction]
+    public NativeArray<WalkerSnapshot> Snapshots;
+
+    void Execute(Entity entity, [EntityIndexInQuery] int index,
+                 in LocalTransform transform, in Walker walker,
+                 DynamicBuffer<Waypoint> points)
+    {
+        float3 heading = float3.zero;
+        int n = points.Length;
+        if (n > 0)
         {
-            if (points.Length == 0) continue;
+            float3 to = points[walker.TargetIndex % n].Position - transform.Position;
+            to.y = 0f;
+            heading = math.normalizesafe(to);
+        }
 
-            // 1. идём к текущей точке маршрута
-            float3 pos = transform.ValueRO.Position;
-            float3 target = points[walker.ValueRO.TargetIndex].Position;
-            float3 toTarget = target - pos;
-            float distance = math.length(toTarget);
+        Snapshots[index] = new WalkerSnapshot
+        {
+            Position = transform.Position,
+            Heading = heading,
+            Size = transform.Scale,
+            Priority = walker.Priority,
+            Id = entity.Index
+        };
+    }
+}
 
-            if (distance <= ArriveRadius)
+// Фаза 2: планируем шаг и смещение вбок
+[BurstCompile]
+partial struct PlanJob : IJobEntity
+{
+    public float Dt;
+
+    [ReadOnly] public NativeArray<WalkerSnapshot> Snapshots;
+
+    [NativeDisableParallelForRestriction]
+    public NativeArray<WalkerPlan> Plans;
+
+    void Execute([EntityIndexInQuery] int index, in LocalTransform transform,
+                 ref Walker walker, DynamicBuffer<Waypoint> points)
+    {
+        float3 pos = transform.Position;
+        var plan = new WalkerPlan { Desired = pos, Moving = false };
+
+        int n = points.Length;
+        if (n == 0)
+        {
+            Plans[index] = plan;
+            return;
+        }
+
+        var me = Snapshots[index];
+        int target = walker.TargetIndex % n;
+        float3 tgt = points[target].Position;
+        float3 prev = points[(target + n - 1) % n].Position;
+
+        // направление текущего отрезка маршрута и «право» от него
+        float3 seg = tgt - prev;
+        seg.y = 0f;
+        float3 segDir = math.normalizesafe(seg);
+        float3 right = new float3(segDir.z, 0f, -segDir.x);
+
+        // есть ли встречный куб?
+        bool oncoming = false;
+        for (int j = 0; j < Snapshots.Length; j++)
+        {
+            if (j == index) continue;
+
+            var o = Snapshots[j];
+            float3 d = o.Position - pos;
+            d.y = 0f;
+
+            float minDist = 0.5f * (o.Size + me.Size) + WalkConfig.Gap;
+            float ahead = math.dot(d, segDir);        // насколько он впереди
+            float side = math.abs(math.dot(d, right)); // насколько он сбоку
+
+            if (ahead > -minDist && ahead < WalkConfig.DetectRange &&
+                side < minDist + WalkConfig.LaneOffset &&
+                math.dot(o.Heading, segDir) < -0.5f)
             {
-                walker.ValueRW.TargetIndex = (walker.ValueRO.TargetIndex + 1) % points.Length;
+                oncoming = true;
+                break;
             }
-            else
-            {
-                float step = math.min(walker.ValueRO.Speed * dt, distance);
-                pos += toTarget / distance * step;
-            }
+        }
 
-            // 2. выталкиваем себя из более главных кубов
-            for (int pass = 0; pass < 2; pass++)
+        // плавно уходим вправо при встрече и возвращаемся на линию после неё
+        float targetLane = oncoming ? WalkConfig.LaneOffset * me.Size : 0f;
+        float maxDelta = WalkConfig.LaneSpeed * Dt;
+        walker.Lane += math.clamp(targetLane - walker.Lane, -maxDelta, maxDelta);
+
+        float3 aim = tgt + right * walker.Lane;
+        float3 to2 = aim - pos;
+        to2.y = 0f;
+        float dist = math.length(to2);
+
+        if (dist <= WalkConfig.ArriveRadius)
+        {
+            walker.TargetIndex = (target + 1) % n;
+        }
+        else
+        {
+            float step = math.min(walker.Speed * Dt, dist);
+            plan.Desired = pos + to2 / dist * step;
+            plan.Moving = true;
+        }
+
+        Plans[index] = plan;
+    }
+}
+
+// Фаза 3: решаем, можно ли шагнуть, и двигаем куб
+[BurstCompile]
+[WithAll(typeof(Walker), typeof(Waypoint))]
+partial struct MoveJob : IJobEntity
+{
+    [ReadOnly] public NativeArray<WalkerSnapshot> Snapshots;
+    [ReadOnly] public NativeArray<WalkerPlan> Plans;
+
+    void Execute([EntityIndexInQuery] int index, ref LocalTransform transform)
+    {
+        var plan = Plans[index];
+        if (!plan.Moving) return;
+
+        var me = Snapshots[index];
+        float3 myDir = math.normalizesafe(plan.Desired - me.Position);
+
+        for (int j = 0; j < Snapshots.Length; j++)
+        {
+            if (j == index) continue;
+
+            var other = Snapshots[j];
+            var otherPlan = Plans[j];
+
+            float minDist = 0.5f * (me.Size + other.Size) + WalkConfig.Gap;
+            bool otherIsHigher = other.Priority < me.Priority ||
+                                 (other.Priority == me.Priority && other.Id < me.Id);
+
+            // нельзя лезть в тело другого куба
+            if (WalkMath.Blocks(me.Position, plan.Desired, other.Position, minDist)) return;
+
+            if (!otherIsHigher) continue; // менее главных мы не ждём
+
+            // нельзя лезть туда, куда шагнёт главный куб,
+            // но только если мы сами не мешаем ему шагнуть
+            bool otherBlockedByMe = otherPlan.Moving &&
+                WalkMath.Blocks(other.Position, otherPlan.Desired, me.Position, minDist);
+
+            if (otherPlan.Moving && !otherBlockedByMe &&
+                WalkMath.Blocks(me.Position, plan.Desired, otherPlan.Desired, minDist)) return;
+
+            // не въезжать в «коридор» главного куба
+            float3 otherDir = otherPlan.Moving
+                ? math.normalizesafe(otherPlan.Desired - other.Position)
+                : float3.zero;
+
+            bool inside = false; // я уже стою в его коридоре?
+            bool hit = false;    // мой путь вперёд пересекает его коридор?
+            for (int a = 0; a <= 2; a++)
             {
-                for (int i = 0; i < entities.Length; i++)
+                float3 c = other.Position + otherDir * (WalkConfig.LookAhead * a * 0.5f);
+                if (WalkMath.Cheb(me.Position, c) < minDist) inside = true;
+
+                for (int b = 1; b <= 2; b++)
                 {
-                    if (entities[i].Index >= self.Index) continue; // главнее тот, у кого номер меньше
-
-                    float3 other = others[i].Position;
-                    float minDist = 0.5f * (others[i].Scale + transform.ValueRO.Scale) + Gap;
-
-                    float dx = pos.x - other.x;
-                    float dz = pos.z - other.z;
-                    float overlapX = minDist - math.abs(dx);
-                    float overlapZ = minDist - math.abs(dz);
-
-                    if (overlapX > 0f && overlapZ > 0f)
-                    {
-                        // отодвигаемся по той оси, где залезли меньше
-                        if (overlapX < overlapZ)
-                            pos.x += dx >= 0f ? overlapX : -overlapX;
-                        else
-                            pos.z += dz >= 0f ? overlapZ : -overlapZ;
-                    }
+                    float3 m = me.Position + myDir * (WalkConfig.LookAhead * b * 0.5f);
+                    if (WalkMath.Cheb(m, c) < minDist) hit = true;
                 }
             }
-
-            transform.ValueRW.Position = pos;
+            if (hit && !inside) return; // ждём до въезда в коридор
         }
+
+        transform.Position = plan.Desired;
+    }
+}
+
+public partial struct WalkSystem : ISystem
+{
+    EntityQuery query;
+
+    public void OnCreate(ref SystemState state)
+    {
+        query = SystemAPI.QueryBuilder()
+            .WithAll<Walker, Waypoint, LocalTransform>().Build();
+        state.RequireForUpdate(query);
+    }
+
+    public void OnUpdate(ref SystemState state)
+    {
+        int count = query.CalculateEntityCount();
+        if (count == 0) return;
+
+        var snapshots = new NativeArray<WalkerSnapshot>(count, Allocator.TempJob);
+        var plans = new NativeArray<WalkerPlan>(count, Allocator.TempJob);
+
+        state.Dependency = new SnapshotJob
+        {
+            Snapshots = snapshots
+        }.ScheduleParallel(state.Dependency);
+
+        state.Dependency = new PlanJob
+        {
+            Dt = SystemAPI.Time.DeltaTime,
+            Snapshots = snapshots,
+            Plans = plans
+        }.ScheduleParallel(state.Dependency);
+
+        state.Dependency = new MoveJob
+        {
+            Snapshots = snapshots,
+            Plans = plans
+        }.ScheduleParallel(state.Dependency);
+
+        state.Dependency = snapshots.Dispose(state.Dependency);
+        state.Dependency = plans.Dispose(state.Dependency);
     }
 }

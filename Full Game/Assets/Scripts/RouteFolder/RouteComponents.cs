@@ -15,5 +15,6 @@ public struct Walker : IComponentData
     public int TargetIndex; // к какой точке по счёту идёт сейчас
     public int Priority;    // меньше число — главнее
     public float Lane;      // на сколько сейчас смещён вправо от линии
-
+    public bool GoingToSpecial; // идёт/стоит в спец-точке
+    public float3 SpecialPoint; // куда идти
 }

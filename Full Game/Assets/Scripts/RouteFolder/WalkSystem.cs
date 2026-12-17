@@ -60,7 +60,14 @@ partial struct SnapshotJob : IJobEntity
     {
         float3 heading = float3.zero;
         int n = points.Length;
-        if (n > 0)
+
+        if (walker.GoingToSpecial)
+        {
+            float3 to = walker.SpecialPoint - transform.Position;
+            to.y = 0f;
+            heading = math.normalizesafe(to);
+        }
+        else if (n > 0)
         {
             float3 to = points[walker.TargetIndex % n].Position - transform.Position;
             to.y = 0f;
@@ -90,75 +97,90 @@ partial struct PlanJob : IJobEntity
     public NativeArray<WalkerPlan> Plans;
 
     void Execute([EntityIndexInQuery] int index, in LocalTransform transform,
-                 ref Walker walker, DynamicBuffer<Waypoint> points)
-    {
-        float3 pos = transform.Position;
-        var plan = new WalkerPlan { Desired = pos, Moving = false };
+             ref Walker walker, DynamicBuffer<Waypoint> points)
+{
+    float3 pos = transform.Position;
+    var plan = new WalkerPlan { Desired = pos, Moving = false };
 
-        int n = points.Length;
-        if (n == 0)
+    int n = points.Length;
+    if (n == 0)
+    {
+        Plans[index] = plan;
+        return;
+    }
+
+    if (walker.GoingToSpecial)
+    {
+        float3 to = walker.SpecialPoint - pos;
+        to.y = 0f;
+        float distToSpecial = math.length(to);
+
+        if (distToSpecial <= WalkConfig.ArriveRadius)
         {
             Plans[index] = plan;
             return;
         }
 
-        var me = Snapshots[index];
-        int target = walker.TargetIndex % n;
-        float3 tgt = points[target].Position;
-        float3 prev = points[(target + n - 1) % n].Position;
-
-        // направление текущего отрезка маршрута и «право» от него
-        float3 seg = tgt - prev;
-        seg.y = 0f;
-        float3 segDir = math.normalizesafe(seg);
-        float3 right = new float3(segDir.z, 0f, -segDir.x);
-
-        // есть ли встречный куб?
-        bool oncoming = false;
-        for (int j = 0; j < Snapshots.Length; j++)
-        {
-            if (j == index) continue;
-
-            var o = Snapshots[j];
-            float3 d = o.Position - pos;
-            d.y = 0f;
-
-            float minDist = 0.5f * (o.Size + me.Size) + WalkConfig.Gap;
-            float ahead = math.dot(d, segDir);        // насколько он впереди
-            float side = math.abs(math.dot(d, right)); // насколько он сбоку
-
-            if (ahead > -minDist && ahead < WalkConfig.DetectRange &&
-                side < minDist + WalkConfig.LaneOffset &&
-                math.dot(o.Heading, segDir) < -0.5f)
-            {
-                oncoming = true;
-                break;
-            }
-        }
-
-        // плавно уходим вправо при встрече и возвращаемся на линию после неё
-        float targetLane = oncoming ? WalkConfig.LaneOffset * me.Size : 0f;
-        float maxDelta = WalkConfig.LaneSpeed * Dt;
-        walker.Lane += math.clamp(targetLane - walker.Lane, -maxDelta, maxDelta);
-
-        float3 aim = tgt + right * walker.Lane;
-        float3 to2 = aim - pos;
-        to2.y = 0f;
-        float dist = math.length(to2);
-
-        if (dist <= WalkConfig.ArriveRadius)
-        {
-            walker.TargetIndex = (target + 1) % n;
-        }
-        else
-        {
-            float step = math.min(walker.Speed * Dt, dist);
-            plan.Desired = pos + to2 / dist * step;
-            plan.Moving = true;
-        }
-
+        plan.Desired = pos + to / distToSpecial * math.min(walker.Speed * Dt, distToSpecial);
+        plan.Moving = true;
         Plans[index] = plan;
+        return;
     }
+
+    var me = Snapshots[index];
+    int target = walker.TargetIndex % n;
+    float3 tgt = points[target].Position;
+    float3 prev = points[(target + n - 1) % n].Position;
+
+    float3 seg = tgt - prev;
+    seg.y = 0f;
+    float3 segDir = math.normalizesafe(seg);
+    float3 right = new float3(segDir.z, 0f, -segDir.x);
+
+    bool oncoming = false;
+    for (int j = 0; j < Snapshots.Length; j++)
+    {
+        if (j == index) continue;
+
+        var o = Snapshots[j];
+        float3 d = o.Position - pos;
+        d.y = 0f;
+
+        float minDist = 0.5f * (o.Size + me.Size) + WalkConfig.Gap;
+        float ahead = math.dot(d, segDir);
+        float side = math.abs(math.dot(d, right));
+
+        if (ahead > -minDist && ahead < WalkConfig.DetectRange &&
+            side < minDist + WalkConfig.LaneOffset &&
+            math.dot(o.Heading, segDir) < -0.5f)
+        {
+            oncoming = true;
+            break;
+        }
+    }
+
+    float targetLane = oncoming ? WalkConfig.LaneOffset * me.Size : 0f;
+    float maxDelta = WalkConfig.LaneSpeed * Dt;
+    walker.Lane += math.clamp(targetLane - walker.Lane, -maxDelta, maxDelta);
+
+    float3 aim = tgt + right * walker.Lane;
+    float3 to2 = aim - pos;
+    to2.y = 0f;
+    float dist = math.length(to2);
+
+    if (dist <= WalkConfig.ArriveRadius)
+    {
+        walker.TargetIndex = (target + 1) % n;
+    }
+    else
+    {
+        float step = math.min(walker.Speed * Dt, dist);
+        plan.Desired = pos + to2 / dist * step;
+        plan.Moving = true;
+    }
+
+    Plans[index] = plan;
+}
 }
 
 // Фаза 3: решаем, можно ли шагнуть, и двигаем куб
@@ -230,17 +252,43 @@ public partial struct WalkSystem : ISystem
 {
     EntityQuery query;
 
+    float timer;
+    Unity.Mathematics.Random rng;
+
     public void OnCreate(ref SystemState state)
     {
         query = SystemAPI.QueryBuilder()
             .WithAll<Walker, Waypoint, LocalTransform>().Build();
         state.RequireForUpdate(query);
+
+        timer = 15f;
+        rng = new Unity.Mathematics.Random(12345);
     }
 
     public void OnUpdate(ref SystemState state)
     {
         int count = query.CalculateEntityCount();
         if (count == 0) return;
+
+        timer -= SystemAPI.Time.DeltaTime;
+        if (timer <= 0f)
+        {
+            timer = 60f;
+
+            var arr = query.ToEntityArray(Allocator.Temp);
+            if (arr.Length > 0)
+            {
+                var e = arr[rng.NextInt(0, arr.Length)];
+                var w = SystemAPI.GetComponent<Walker>(e);
+                if (!w.GoingToSpecial)
+                {
+                    w.GoingToSpecial = true;
+                    SystemAPI.SetComponent(e, w);
+                }
+            }
+            arr.Dispose();
+        }
+
 
         var snapshots = new NativeArray<WalkerSnapshot>(count, Allocator.TempJob);
         var plans = new NativeArray<WalkerPlan>(count, Allocator.TempJob);

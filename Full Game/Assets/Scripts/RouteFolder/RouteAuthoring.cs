@@ -1,4 +1,5 @@
 using Unity.Entities;
+using Unity.Mathematics;
 using UnityEngine;
 
 public class RouteAuthoring : MonoBehaviour
@@ -6,6 +7,7 @@ public class RouteAuthoring : MonoBehaviour
     public float Speed = 2f;
     public int Priority = 0; // меньше число — главнее
     public Transform[] Points;
+    public Transform SpecialPoint; // точка, куда раз в минуту уходит случайный человечек
 
     class Baker : Baker<RouteAuthoring>
     {
@@ -17,7 +19,12 @@ public class RouteAuthoring : MonoBehaviour
             {
                 Speed = authoring.Speed,
                 TargetIndex = 0,
-                Priority = authoring.Priority
+                Priority = authoring.Priority,
+                Lane = 0f,
+                GoingToSpecial = false,
+                SpecialPoint = authoring.SpecialPoint != null
+                    ? (float3)authoring.SpecialPoint.position
+                    : float3.zero
             });
 
             var buffer = AddBuffer<Waypoint>(entity);
@@ -27,6 +34,9 @@ public class RouteAuthoring : MonoBehaviour
                 DependsOn(point);
                 buffer.Add(new Waypoint { Position = point.position });
             }
+
+            if (authoring.SpecialPoint != null)
+                DependsOn(authoring.SpecialPoint);
         }
     }
 }
